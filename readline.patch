@@ -1,0 +1,375 @@
+--- a/bashline.c
++++ b/bashline.c
+@@ -1928,6 +1928,7 @@
+   result = search_for_command (cname, 0);
+   if (result)
+     {
++      free (cname);
+       *name = result;
+       return 1;
+     }
+--- a/lib/readline/Makefile.in
++++ b/lib/readline/Makefile.in
+@@ -184,7 +184,8 @@
+ complete.o: ansi_stdlib.h posixdir.h posixstat.h
+ complete.o: rldefs.h ${BUILD_DIR}/config.h rlconf.h
+ complete.o: readline.h keymaps.h rltypedefs.h chardefs.h tilde.h rlstdc.h
+-complete.o: colors.h
++complete.o: smart_tab.c tcap.h colors.h
++complete.o: ADDON_CFLAGS += -Wall -Wextra -Wformat=2 -Wshadow
+ display.o: ansi_stdlib.h posixstat.h
+ display.o: rldefs.h ${BUILD_DIR}/config.h rlconf.h
+ display.o: tcap.h
+--- a/lib/readline/bind.c
++++ b/lib/readline/bind.c
+@@ -1917,6 +1917,7 @@
+   { "prefer-visible-bell",	&_rl_prefer_visible_bell,	V_SPECIAL },
+   { "print-completions-horizontally", &_rl_print_completions_horizontally, 0 },
+   { "revert-all-at-newline",	&_rl_revert_all_at_newline,	0 },
++  { "smart-tab", &_rl_smart_tab, 0 },
+   { "show-all-if-ambiguous",	&_rl_complete_show_all,		0 },
+   { "show-all-if-unmodified",	&_rl_complete_show_unmodified,	0 },
+   { "show-mode-in-prompt",	&_rl_show_mode_in_prompt,	0 },
+--- a/lib/readline/complete.c
++++ b/lib/readline/complete.c
+@@ -72,6 +72,7 @@
+ #include "readline.h"
+ #include "xmalloc.h"
+ #include "rlprivate.h"
++#include "tcap.h"
+ 
+ #if defined (COLOR_SUPPORT)
+ #  include "colors.h"
+@@ -799,6 +800,9 @@
+   return width;
+ }
+ 
++static int smart_print_limit = -1;
++static int smart_underline;
++
+ #define ELLIPSIS_LEN	3
+ 
+ static int
+@@ -835,15 +839,18 @@
+     colored_stat_start (real_pathname);
+ #endif
+ 
++  if (smart_underline)
++    tputs (rl_get_termcap ("us"), 1, _rl_output_character_function);
++
+   if (prefix_bytes && _rl_completion_prefix_display_length > 0 &&
+       prefix_bytes > _rl_completion_prefix_display_length)
+     {
+       char ellipsis;
+ 
+       ellipsis = (to_print[prefix_bytes] == '.') ? '_' : '.';
+-      for (w = 0; w < ELLIPSIS_LEN; w++)
++      for (w = 0; w < ELLIPSIS_LEN && (smart_print_limit < 0 || w < smart_print_limit); w++)
+ 	putc (ellipsis, rl_outstream);
+-      printed_len = ELLIPSIS_LEN;
++      printed_len = w;
+     }
+ #if defined (COLOR_SUPPORT)
+   else if (prefix_bytes && _rl_colored_completion_prefix > 0)
+@@ -852,12 +859,18 @@
+       prefix_bytes = 0;
+       /* XXX - print color indicator start here */
+       colored_prefix_start ();
++      if (smart_underline)
++	tputs (rl_get_termcap ("us"), 1, _rl_output_character_function);
+     }
+ #endif
+ 
+   s = to_print + prefix_bytes;
+   while (*s)
+     {
++      if (smart_print_limit >= 0 &&
++	  (printed_len >= smart_print_limit ||
++	   ((CTRL_CHAR (*s) || *s == RUBOUT) && printed_len + 2 > smart_print_limit)))
++	break;
+       if (CTRL_CHAR (*s))
+         {
+           putc ('^', rl_outstream);
+@@ -885,6 +898,7 @@
+ 	  if (MB_INVALIDCH (tlen))
+ 	    {
+ 	      tlen = 1;
++	      w = -1;
+ 	      width = 1;
+ 	      memset (&ps, 0, sizeof (mbstate_t));
+ 	    }
+@@ -895,7 +909,12 @@
+ 	      w = WCWIDTH (wc);
+ 	      width = (w >= 0) ? w : 1;
+ 	    }
+-	  fwrite (s, 1, tlen, rl_outstream);
++	  if (smart_print_limit >= 0 && printed_len + width > smart_print_limit)
++	    break;
++	  if (smart_print_limit >= 0 && w < 0)
++	    putc ('?', rl_outstream);
++	  else
++	    fwrite (s, 1, tlen, rl_outstream);
+ 	  s += tlen;
+ 	  printed_len += width;
+ #else
+@@ -1039,6 +1058,8 @@
+       xfree (s);
+       if (extension_char)
+ 	{
++	  if (smart_underline)
++	    tputs (rl_get_termcap ("us"), 1, _rl_output_character_function);
+ 	  putc (extension_char, rl_outstream);
+ 	  printed_len++;
+ 	}
+@@ -1523,15 +1544,10 @@
+   return _rl_screenwidth;
+ }
+ 
+-/* A convenience function for displaying a list of strings in
+-   columnar format on readline's output stream.  MATCHES is the list
+-   of strings, in argv format, LEN is the number of strings in MATCHES,
+-   and MAX is the length of the longest string in MATCHES. */
+-void
+-rl_display_match_list (char **matches, int len, int max)
++static int
++display_prefix (char **matches, int *max)
+ {
+-  int count, limit, printed_len, lines, cols;
+-  int i, j, k, l, common_length, sind;
++  int common_length, sind;
+   char *temp, *t;
+ 
+   /* Find the length of the prefix common to all items: length as displayed
+@@ -1544,11 +1560,11 @@
+       temp = rl_filename_completion_desired ? strrchr (t, '/') : 0;
+       common_length = temp ? fnwidth (temp) : fnwidth (t);
+       sind = temp ? strlen (temp) : strlen (t);
+-      if (common_length > max || sind > max)
++      if (common_length > *max || sind > *max)
+ 	common_length = sind = 0;
+ 
+       if (common_length > _rl_completion_prefix_display_length && common_length > ELLIPSIS_LEN)
+-	max -= common_length - ELLIPSIS_LEN;
++	*max -= common_length - ELLIPSIS_LEN;
+       else if (_rl_colored_completion_prefix <= 0)
+ 	common_length = sind = 0;
+     }
+@@ -1559,11 +1575,26 @@
+       temp = rl_filename_completion_desired ? strrchr (t, '/') : 0;
+       common_length = temp ? fnwidth (temp) : fnwidth (t);
+       sind = temp ? RL_STRLEN (temp+1) : RL_STRLEN (t);		/* want portion after final slash */
+-      if (common_length > max || sind > max)
++      if (common_length > *max || sind > *max)
+ 	common_length = sind = 0;
+     }
+ #endif
+ 
++  return sind;
++}
++
++/* A convenience function for displaying a list of strings in
++   columnar format on readline's output stream.  MATCHES is the list
++   of strings, in argv format, LEN is the number of strings in MATCHES,
++   and MAX is the length of the longest string in MATCHES. */
++void
++rl_display_match_list (char **matches, int len, int max)
++{
++  int count, limit, printed_len, lines, cols;
++  int i, j, k, l, sind;
++  char *temp;
++
++  sind = display_prefix (matches, &max);
+   /* How many items of MAX length can we fit in the screen window? */
+   cols = complete_get_screenwidth ();
+   max += 2;
+@@ -1987,6 +2018,8 @@
+   return (strcmp (text, match));
+ }
+ 
++#include "smart_tab.c"
++
+ /* Complete the word at or before point.
+    WHAT_TO_DO says what to do with the completion.
+    `?' means list the possible completions.
+@@ -2036,11 +2069,11 @@
+   nontrivial_lcd = matches && compare_match (text, matches[0]) != 0;
+   if (what_to_do == '!' || what_to_do == '@')
+     tlen = strlen (text);
+-  xfree (text);
+ 
+   if (matches == 0)
+     {
+       rl_ding ();
++      xfree (text);
+       FREE (saved_line_buffer);
+       completion_changed_buffer = 0;
+       last_completion_failed = 1;
+@@ -2057,6 +2090,7 @@
+   if (postprocess_matches (&matches, i) == 0)
+     {
+       rl_ding ();
++      xfree (text);
+       FREE (saved_line_buffer);
+       completion_changed_buffer = 0;
+       last_completion_failed = 1;
+@@ -2068,6 +2102,20 @@
+   if (matches && matches[0] && *matches[0])
+     last_completion_failed = 0;
+ 
++  if ((what_to_do == TAB || what_to_do == '!' || what_to_do == '@' || what_to_do == '?') &&
++      matches[1] && selection_available () &&
++      (*matches[0] == 0 || compare_match (text, matches[0]) == 0) &&
++      end == rl_point && strcmp (rl_line_buffer, saved_line_buffer) == 0)
++    {
++      xfree (text);
++      selection_start (matches, saved_line_buffer, start, delimiter, quote_char);
++      matches = NULL;
++      saved_line_buffer = NULL;
++      completion_changed_buffer = 0;
++      goto complete;
++    }
++
++  xfree (text);
+   switch (what_to_do)
+     {
+     case TAB:
+@@ -2160,6 +2208,7 @@
+       return 1;
+     }
+ 
++complete:
+   _rl_free_match_list (matches);
+ 
+   /* Check to see if the line has changed through all of this manipulation. */
+--- a/lib/readline/display.c
++++ b/lib/readline/display.c
+@@ -1667,10 +1667,7 @@
+      the exact cursor position and cut-and-paste with certain terminal
+      emulators.  In this calculation, TEMP is the physical screen
+      position of the cursor. */
+-  if (mb_cur_max > 1 && rl_byte_oriented == 0)
+-    temp = _rl_last_c_pos;
+-  else
+-    temp = _rl_last_c_pos - WRAP_OFFSET (_rl_last_v_pos, visible_wrap_offset);
++  temp = _rl_screen_cursor_column ();
+   if (temp == _rl_screenwidth && _rl_term_autowrap && !_rl_horizontal_scroll_mode
+ 	&& _rl_last_v_pos == current_line - 1)
+     {
+@@ -2707,6 +2704,14 @@
+     rl_forced_update_display ();
+ }
+ 
++int
++_rl_screen_cursor_column (void)
++{
++  if (MB_CUR_MAX > 1 && rl_byte_oriented == 0)
++    return _rl_last_c_pos;
++  return _rl_last_c_pos - WRAP_OFFSET (_rl_last_v_pos, visible_wrap_offset);
++}
++
+ /* Move the cursor from _rl_last_c_pos to NEW, which are buffer indices.
+    (Well, when we don't have multibyte characters, _rl_last_c_pos is a
+    buffer index.)
+@@ -3395,6 +3400,7 @@
+   if (_rl_term_cr)
+     {
+       rl_clear_visible_line ();
++      _rl_smart_resize (0);
+       if (_rl_last_v_pos > 0)
+ 	_rl_move_vert (0);
+     }
+@@ -3410,6 +3416,7 @@
+     redraw_prompt (++t);
+   else
+     rl_forced_update_display ();
++  _rl_smart_resize (1);
+ }
+ 
+ void
+--- a/lib/readline/readline.c
++++ b/lib/readline/readline.c
+@@ -482,6 +482,7 @@
+ 
+   RL_CHECK_SIGNALS ();
+ 
++  _rl_smart_cancel ();
+   if (eof)
+     RL_SETSTATE (RL_STATE_EOF);		/* XXX */
+ 
+@@ -584,6 +585,7 @@
+ 
+       if (code)
+ 	{
++	  _rl_smart_cancel ();
+ 	  (*rl_redisplay_function) ();
+ 	  _rl_want_redisplay = 0;
+ 
+@@ -870,6 +872,9 @@
+   _rl_keyseq_cxt *cxt;
+ #endif
+ 
++  if (_rl_smart_key (key, map))
++    return 0;
++
+   if (META_CHAR (key) && _rl_convert_meta_chars_to_ascii)
+     {
+       if (map[ESC].type == ISKMAP)
+--- a/lib/readline/rlprivate.h
++++ b/lib/readline/rlprivate.h
+@@ -515,6 +515,8 @@
+ 
+ /* display.c */
+ extern int _rl_vis_botlin;
++extern int _rl_screen_cursor_column (void);
++extern int _rl_last_v_pos;
+ extern int _rl_last_c_pos;
+ extern int _rl_suppress_redisplay;
+ extern int _rl_want_redisplay;
+@@ -544,6 +546,10 @@
+ extern int _rl_utf8locale;
+ 
+ /* readline.c */
++extern int _rl_smart_tab;
++extern void _rl_smart_cancel (void);
++extern void _rl_smart_resize (int);
++extern int _rl_smart_key (int, Keymap);
+ extern int _rl_echoing_p;
+ extern int _rl_horizontal_scroll_mode;
+ extern int _rl_mark_modified_lines;
+--- a/lib/readline/signals.c
++++ b/lib/readline/signals.c
+@@ -566,6 +566,7 @@
+ void
+ rl_cleanup_after_signal (void)
+ {
++  _rl_smart_cancel ();
+   _rl_clean_up_for_exit ();
+   if (rl_deprep_term_function)
+     (*rl_deprep_term_function) ();
+--- a/lib/readline/terminal.c
++++ b/lib/readline/terminal.c
+@@ -412,12 +412,14 @@
+ 
+ /* This should be kept sorted, just in case we decide to change the
+    search algorithm to something smarter. */
++static char *term_us, *term_ue, *term_cd;
+ static const struct _tc_string tc_strings[] =
+ {
+   { "@7", &_rl_term_at7 },
+   { "DC", &_rl_term_DC },
+   { "E3", &_rl_term_clrscroll },
+   { "IC", &_rl_term_IC },
++  { "cd", &term_cd },
+   { "ce", &_rl_term_clreol },
+   { "cl", &_rl_term_clrpag },
+   { "cr", &_rl_term_cr },
+@@ -444,7 +446,9 @@
+   { "pc", &_rl_term_pc },
+   { "se", &_rl_term_se },
+   { "so", &_rl_term_so },
++  { "ue", &term_ue },
+   { "up", &_rl_term_up },
++  { "us", &term_us },
+   { "vb", &_rl_visible_bell },
+   { "vs", &_rl_term_vs },
+   { "ve", &_rl_term_ve },
